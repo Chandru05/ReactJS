@@ -29,6 +29,25 @@ const ProductCard: React.FC<ProductCardProps> = ({ product, productVariants, onA
     ? Math.round(((selectedVariant.original_price - (selectedVariant.price ?? selectedVariant.original_price)) / selectedVariant.original_price) * 100)
     : 0;
 
+  // When variants list changes, ensure we have a valid default selection
+  useEffect(() => {
+    if (productVariants.length === 0) {
+      setSelectedSize('');
+      setSelectedColor('');
+      return;
+    }
+    // If current size is not present anymore, reset to first
+    if (!sizes.includes(selectedSize)) {
+      setSelectedSize(sizes[0]);
+    }
+    // Recompute colors based on (possibly new) selectedSize
+    const sizeColors = Array.from(new Set(productVariants.filter(v => v.size === (sizes.includes(selectedSize) ? selectedSize : sizes[0])).map(v => v.color)));
+    if (!sizeColors.includes(selectedColor)) {
+      setSelectedColor(sizeColors[0] ?? '');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [productVariants]);
+
   // Update colors when size changes
   useEffect(() => {
     const newColors = Array.from(new Set(productVariants.filter((v: ProductVariant) => v.size === selectedSize).map((v: ProductVariant) => v.color)));
@@ -36,7 +55,7 @@ const ProductCard: React.FC<ProductCardProps> = ({ product, productVariants, onA
       setSelectedColor(newColors[0] ?? '');
     }
     // eslint-disable-next-line
-  }, [selectedSize]);
+  }, [selectedSize, productVariants]);
 
   return (
     <div className="bg-white rounded-lg shadow-sm hover:shadow-lg transition-shadow border">

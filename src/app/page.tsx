@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 
 import Header from '@/components/layout/Header';
 
@@ -80,24 +80,105 @@ const App = () => {
   const [quickViewProduct, setQuickViewProduct] = useState<Product | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [variants, setVariants] = useState<ProductVariant[]>([])
+  const [sortOption, setSortOption] = useState<string>('');
+  const [variantsLoading, setVariantsLoading] = useState<boolean>(true);
+  const [toasts, setToasts] = useState<{ id: string; type: 'success' | 'error' | 'info' | 'warning'; message: string }[]>([]);
+
+  const addToast = (type: 'success' | 'error' | 'info' | 'warning', message: string, ttl = 3500) => {
+    const id = typeof crypto !== 'undefined' && (crypto as any).randomUUID ? (crypto as any).randomUUID() : Math.random().toString(36).slice(2);
+    setToasts(prev => [...prev, { id, type, message }]);
+    setTimeout(() => setToasts(prev => prev.filter(t => t.id !== id)), ttl);
+  };
 
   
   const { cart, addToCart, updateQuantity, removeFromCart, getCartTotal, getCartCount } = useCart();
   const { user, isAdmin, login, logout } = useAuth();
+  // Fetch variants and subscribe on mount
+  useEffect(() => {
+    const load = async () => {
+      setVariantsLoading(true);
+      const { data, error } = await supabase.from('product_variants').select('*');
+      if (error) {
+        console.error('fetch variants error', error);
+        addToast('error', 'Failed to load variants');
+      } else if (data) {
+        setVariants(data as ProductVariant[]);
+      }
+      setVariantsLoading(false);
+    };
+    load();
+    const channel = supabase
+      .channel('rt-product-variants')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'product_variants' }, (payload) => {
+        setVariants(prev => {
+          if (payload.eventType === 'DELETE') {
+            return prev.filter(v => v.id !== (payload.old as any).id);
+          }
+          const newRow = payload.new as any;
+          const idx = prev.findIndex(v => v.id === newRow.id);
+          if (idx === -1) return [...prev, newRow];
+          const copy = [...prev];
+          copy[idx] = newRow;
+          return copy;
+        });
+      })
+      .subscribe();
+    return () => { supabase.removeChannel(channel); };
+  }, []);
+
+  // Derived product metrics based on current variant list
+  const enrichedProducts = useMemo(() => {
+    return products.map(p => {
+      const pv = variants.filter(v => v.product_id === p.id);
+      if (pv.length === 0) return p;
+      let minPrice: number | undefined = undefined;
+      let totalStock = 0;
+      pv.forEach(v => {
+        const effPrice = v.price ?? (v.original_price - (v.original_price * (v.discount / 100)));
+        if (effPrice !== undefined && (minPrice === undefined || effPrice < minPrice)) {
+          minPrice = effPrice;
+        }
+        totalStock += v.stock ?? 0;
+      });
+      return { ...p, minPrice, totalStock } as Product & { minPrice?: number; totalStock?: number };
+    });
+  }, [products, variants]);
   
   // const filteredProducts = selectedCategory === 'all' 
   //   ? products 
   //   : products.filter(product => product.category.toLowerCase().includes(selectedCategory.toLowerCase()));
 
-const filteredProducts = products.filter((p) =>
-  p.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-  p.category.toLowerCase().includes(searchQuery.toLowerCase())
-);
+// Visible products pipeline: enrich -> filter by category & search -> sort
+const visibleProducts = useMemo(() => {
+  const list = enrichedProducts ?? products;
+  const lowered = searchQuery.toLowerCase();
+  let filtered = list.filter(p => {
+    const matchesSearch = p.name.toLowerCase().includes(lowered) || p.category.toLowerCase().includes(lowered);
+    const matchesCategory = selectedCategory === 'all' || p.category.toLowerCase().includes(selectedCategory.toLowerCase());
+    return matchesSearch && matchesCategory;
+  });
+  switch (sortOption) {
+    case 'price-asc':
+      filtered = filtered.slice().sort((a: any, b: any) => (a.minPrice ?? Infinity) - (b.minPrice ?? Infinity));
+      break;
+    case 'price-desc':
+      filtered = filtered.slice().sort((a: any, b: any) => (b.minPrice ?? -1) - (a.minPrice ?? -1));
+      break;
+    case 'newest':
+      filtered = filtered.slice().sort((a: any, b: any) => new Date(b.created_at ?? 0).getTime() - new Date(a.created_at ?? 0).getTime());
+      break;
+    case 'best-rated':
+      filtered = filtered.slice().sort((a: any, b: any) => (b.rating ?? 0) - (a.rating ?? 0));
+      break;
+    default:
+      break;
+  }
+  return filtered;
+}, [enrichedProducts, products, searchQuery, selectedCategory, sortOption]);
   
   const handleAddToCart = (product: Product, size: string, color: string) => {
     addToCart(product, size, color);
-    // Show success message (in real app, you'd use a toast library)
-    alert(`Added ${product.name} to cart!`);
+    addToast('success', `Added ${product.name} (${size}/${color}) to cart`);
   };
   
   const handleCheckout = (orderData: CheckoutFormData) => {
@@ -128,7 +209,7 @@ const filteredProducts = products.filter((p) =>
     
     setIsCheckoutOpen(false);
     
-    alert(`Order ${newOrder.id} placed successfully! We'll contact you soon to confirm.`);
+    addToast('success', `Order ${newOrder.id} placed successfully`);
   };
 
 // Add Product
@@ -149,6 +230,7 @@ const handleAddProduct = async (product: Product, variants: ProductVariant[]) =>
   const prodId = productData.id;
 
     const variantsPayload = variants.map(v => ({
+    id: v.id || (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2)),
     product_id: prodId,
     size: v.size,
     color: v.color,
@@ -167,10 +249,10 @@ const handleAddProduct = async (product: Product, variants: ProductVariant[]) =>
     return;
   }
 
-  const { error: vErr } = await supabase
+  const { error: vErr, data: insertedVariants } = await supabase
     .from('product_variants')
     .upsert(variantsPayload, { ignoreDuplicates: false })
-    .eq('product_id', prodId);
+    .select();
 
   if (vErr) {
       if (vErr.code === '23505') { // Unique constraint violation
@@ -181,12 +263,15 @@ const handleAddProduct = async (product: Product, variants: ProductVariant[]) =>
     return;
   }
 
-  // Optimistically update the local products list
+  // Optimistically update local state
   setProducts(prev => [...prev, productData]);
+  if (insertedVariants) {
+    setVariants(prev => [...prev, ...insertedVariants]);
+  }
 };
 
 // Update Product
-const handleUpdateProduct = async (product: Product, variants: ProductVariant[]): Promise<void> => {
+const handleUpdateProduct = async (product: Product, incomingVariants: ProductVariant[]): Promise<void> => {
   // update product
   const { data: updatedProduct, error: puErr } = await supabase
     .from('products')
@@ -209,9 +294,37 @@ const handleUpdateProduct = async (product: Product, variants: ProductVariant[])
     return;
   }
 
-  // Upsert variants: use upsert by unique(product_id, size, color)
-  const variantsPayload = variants.map(v => ({
-    id: v.id ?? undefined, // if id exists, db will update; if not, insert
+  // Determine deletions (variants removed in form)
+  const existingForProduct: ProductVariant[] = variants.filter(v => v.product_id === product.id);
+  const incomingKeySet = new Set(incomingVariants.map(v => `${v.size}|||${v.color}`));
+  const toDeleteIds = existingForProduct
+    .filter((v: ProductVariant) => !incomingKeySet.has(`${v.size}|||${v.color}`))
+    .map((v: ProductVariant) => v.id)
+    .filter(Boolean) as string[];
+
+  console.log('[Variant Update] existing ids:', existingForProduct.map(v => v.id));
+  console.log('[Variant Update] incoming keys:', Array.from(incomingKeySet));
+  console.log('[Variant Update] toDeleteIds:', toDeleteIds);
+
+  if (toDeleteIds.length > 0) {
+    const { error: delErr } = await supabase.from('product_variants').delete().in('id', toDeleteIds);
+    if (delErr) {
+      console.error('variant delete err', delErr);
+      addToast('error', 'Failed removing some variants');
+    } else {
+      setVariants(prev => prev.filter(v => !toDeleteIds.includes(v.id!)));
+    }
+  }
+
+  // Deduplicate incoming (size,color)
+  const seen = new Set<string>();
+  const variantsPayload = incomingVariants.filter(v => {
+    const key = `${v.size}|||${v.color}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).map(v => ({
+    id: v.id || (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2)),
     product_id: product.id,
     size: v.size,
     color: v.color,
@@ -224,15 +337,17 @@ const handleUpdateProduct = async (product: Product, variants: ProductVariant[])
   // Skip if no variants to upsert
   if (variantsPayload.length === 0) {
     console.warn("No variants to update for this product.");
+    addToast('info', 'Product updated (no variants remain)');
     return;
   }
 
   // Debug: log the payload being sent
   console.log('Upserting variants payload:', variantsPayload);
 
-  const { error: vErr } = await supabase
+  const { error: vErr, data: upserted } = await supabase
     .from('product_variants')
-    .upsert(variantsPayload, { ignoreDuplicates: false });
+    .upsert(variantsPayload, { ignoreDuplicates: false })
+    .select();
 
   if (vErr) {
     console.error('variants upsert err', vErr);
@@ -241,9 +356,22 @@ const handleUpdateProduct = async (product: Product, variants: ProductVariant[])
   }
 
   // Optimistically update the local products list
-  setProducts(prev =>
-    prev.map(p => (p.id === product.id ? { ...p, ...updatedProduct } : p))
-  );
+  setProducts(prev => prev.map(p => (p.id === product.id ? { ...p, ...updatedProduct } : p)));
+
+  // Merge updated variants into local variant state
+  if (upserted && Array.isArray(upserted)) {
+    setVariants(prev => {
+      const map = new Map<string, ProductVariant>();
+      // existing
+      prev.forEach(v => map.set(v.id ? v.id : `${v.product_id}-${v.size}-${v.color}`, v));
+      (upserted as ProductVariant[]).forEach((v: ProductVariant) => map.set(v.id ? v.id : `${v.product_id}-${v.size}-${v.color}`, v));
+      return Array.from(map.values());
+    });
+  }
+  if (seen.size < incomingVariants.length) {
+    addToast('warning', 'Duplicate variant entries were ignored');
+  }
+  addToast('success', 'Product updated');
 };
 
 // Delete Product
@@ -280,12 +408,12 @@ const handleDeleteProduct = async (id: string) => {
         />
         <AdminDashboard 
           orders={orders}
-          products={products}
+          products={enrichedProducts}
           customers={customers}
           onAddProduct={handleAddProduct}
           onUpdateProduct={handleUpdateProduct}
           onDeleteProduct={handleDeleteProduct} 
-          allVariants={[]}         />
+          allVariants={variants} />
       </div>
     );
   }
@@ -432,29 +560,33 @@ const handleDeleteProduct = async (id: string) => {
               <h1 className="text-2xl font-bold">
                 {selectedCategory === 'all' ? 'All Products' : 
                  categories.find(c => c.slug === selectedCategory)?.name || 'Products'} 
-                ({filteredProducts.length})
+                ({visibleProducts.length})
               </h1>
               
               <div className="flex items-center space-x-4">
                 <div className="hidden md:flex items-center space-x-2">
                   <Filter className="h-4 w-4 text-gray-500" />
-                  <select className="border border-gray-300 rounded px-3 py-2 text-sm">
-                    <option>Sort by</option>
-                    <option>Price: Low to High</option>
-                    <option>Price: High to Low</option>
-                    <option>Newest First</option>
-                    <option>Best Rated</option>
+                  <select 
+                    value={sortOption}
+                    onChange={(e) => setSortOption(e.target.value)}
+                    className="border border-gray-300 rounded px-3 py-2 text-sm"
+                  >
+                    <option value="">Sort by</option>
+                    <option value="price-asc">Price: Low to High</option>
+                    <option value="price-desc">Price: High to Low</option>
+                    <option value="newest">Newest First</option>
+                    <option value="best-rated">Best Rated</option>
                   </select>
                 </div>
               </div>
             </div>
             
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
-              {filteredProducts.map(product => (
+              {visibleProducts.map(product => (
                 <ProductCard 
                   key={product.id} 
                   product={product} 
-                   productVariants={variants.filter(v => v.product_id === product.id)}
+                  productVariants={variants.filter(v => v.product_id === product.id)}
                   onAddToCart={handleAddToCart}
                   onQuickView={setQuickViewProduct}
                 />
@@ -499,7 +631,24 @@ const handleDeleteProduct = async (id: string) => {
           onCancel={() => setIsCheckoutOpen(false)}
         />
       )}
+      {/* Toasts */}
+      <div className="fixed bottom-4 right-4 flex flex-col gap-2 z-50">
+        {toasts.map(t => (
+          <div key={t.id} className={`px-4 py-3 rounded shadow text-sm text-white transition-opacity
+            ${t.type === 'success' ? 'bg-green-600' : ''}
+            ${t.type === 'error' ? 'bg-red-600' : ''}
+            ${t.type === 'info' ? 'bg-blue-600' : ''}
+            ${t.type === 'warning' ? 'bg-yellow-500 text-black' : ''}`}>{t.message}</div>
+        ))}
+      </div>
     </div>
   );
 };
 export default App;
+
+// -------------------- Added Variant Fetch & Derived Product Metrics --------------------
+// Fetch variants & subscribe + derive product summaries
+// Placed at file end to keep main component readable.
+
+// NOTE: Because of Next.js 'use client', side-effects inside component.
+// Add effect inside component definition (patch earlier)
