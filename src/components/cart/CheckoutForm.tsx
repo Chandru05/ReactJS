@@ -12,13 +12,14 @@ interface CartItem {
 }
 
 interface CheckoutFormProps {
-    cart: CartItem[];
-    total: number;
-    onSubmit: (formData: any) => void;
-    onCancel: () => void;
+  cart: CartItem[];
+  total: number;
+  onSubmit: (formData: any) => void; // will receive { ...fields, mode, password? }
+  onCancel: () => void;
 }
 
 const CheckoutForm: React.FC<CheckoutFormProps> = ({ cart, total, onSubmit, onCancel }) => {
+  const [mode, setMode] = useState<'guest' | 'register'>('guest');
   const [formData, setFormData] = useState({
     name: '',
     email: '',
@@ -26,12 +27,24 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({ cart, total, onSubmit, onCa
     address: '',
     city: '',
     pincode: '',
-    notes: ''
+    notes: '',
+    password: '',
+    confirmPassword: ''
   });
   
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    onSubmit(formData);
+    if (mode === 'register') {
+      if (!formData.password || formData.password.length < 6) {
+        alert('Password must be at least 6 characters');
+        return;
+      }
+      if (formData.password !== formData.confirmPassword) {
+        alert('Passwords do not match');
+        return;
+      }
+    }
+    onSubmit({ ...formData, mode });
   };
   
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
@@ -57,22 +70,61 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({ cart, total, onSubmit, onCa
             <div>
               <h3 className="font-semibold mb-4">Order Summary</h3>
               <div className="space-y-3 mb-4">
-                {cart.map((item, index) => (
-                  <div key={`${item.id}-${item.size}-${item.color}-${index}`} className="flex justify-between text-sm">
-                    <span>{item.name} ({item.size}, {item.color}) x{item.quantity}</span>
-                    <span>₹{item.price * item.quantity}</span>
-                  </div>
-                ))}
+                {cart.map((item, index) => {
+                  // Guard: if price missing but has original_price & discount style fields
+                  const derived = (item as any).original_price && (item as any).discount >= 0
+                    ? (item as any).original_price - ((item as any).original_price * ((item as any).discount || 0) / 100)
+                    : 0;
+                  const unitRaw = Number(item.price);
+                  const unit = Number.isFinite(unitRaw) ? unitRaw : Number(derived) || 0;
+                  const line = unit * (Number(item.quantity) || 0);
+                  return (
+                    <div key={`${item.id}-${item.size}-${item.color}-${index}`} className="text-sm">
+                      <div className="flex justify-between">
+                        <span>{item.name} ({item.size}, {item.color})</span>
+                        <span className="text-gray-600">₹{unit.toFixed(2)}</span>
+                      </div>
+                      <div className="flex justify-between text-xs mt-0.5">
+                        <span>Qty: {item.quantity}</span>
+                        <span className="font-medium">Line: ₹{line.toFixed(2)}</span>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
-              <div className="border-t pt-3">
-                <div className="flex justify-between font-semibold">
-                  <span>Total: ₹{total}</span>
+              <div className="border-t pt-3 space-y-1 text-sm">
+                <div className="flex justify-between font-semibold text-base">
+                  <span>Total:</span>
+                  <span>₹{Number(total || 0).toFixed(2)}</span>
                 </div>
               </div>
             </div>
             
             <div>
               <h3 className="font-semibold mb-4">Shipping Information</h3>
+              <div className="flex items-center gap-4 mb-2">
+                <label className="flex items-center gap-1 text-sm">
+                  <input
+                    type="radio"
+                    name="checkout_mode"
+                    value="guest"
+                    checked={mode === 'guest'}
+                    onChange={() => setMode('guest')}
+                  />
+                  Guest Checkout
+                </label>
+                <label className="flex items-center gap-1 text-sm">
+                  <input
+                    type="radio"
+                    name="checkout_mode"
+                    value="register"
+                    checked={mode === 'register'}
+                    onChange={() => setMode('register')}
+                  />
+                  Register & Save Account
+                </label>
+              </div>
+              <p className="text-xs text-gray-500 mb-4">Choose "Register" to create an account while placing this order. Otherwise continue as guest.</p>
               <form onSubmit={handleSubmit} className="space-y-4">
                 <div>
                   <label className="block text-sm font-medium mb-1">Full Name *</label>
@@ -160,6 +212,33 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({ cart, total, onSubmit, onCa
                   ></textarea>
                 </div>
                 
+                {mode === 'register' && (
+                  <>
+                    <div>
+                      <label className="block text-sm font-medium mb-1">Password *</label>
+                      <input
+                        type="password"
+                        name="password"
+                        value={formData.password}
+                        onChange={handleChange}
+                        className="w-full border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-purple-500 focus:border-transparent"
+                        required={mode === 'register'}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium mb-1">Confirm Password *</label>
+                      <input
+                        type="password"
+                        name="confirmPassword"
+                        value={formData.confirmPassword}
+                        onChange={handleChange}
+                        className="w-full border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-purple-500 focus:border-transparent"
+                        required={mode === 'register'}
+                      />
+                    </div>
+                  </>
+                )}
+
                 <div className="bg-yellow-50 border border-yellow-200 rounded-lg p-4">
                   <p className="text-sm text-yellow-800">
                     <strong>Payment Method:</strong> Cash on Delivery (COD)<br/>

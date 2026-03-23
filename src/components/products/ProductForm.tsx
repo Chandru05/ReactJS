@@ -34,6 +34,8 @@ const ProductForm: React.FC<ProductFormProps> = ({ product, variants = [], onSav
   // store stock and pricing per variant keyed by `${size}-${color}`
   const [variantStocks, setVariantStocks] = useState<Record<string, number>>({});
   const [variantPricing, setVariantPricing] = useState<Record<string, { original_price: number; discount: number }>>({});
+  // color-level image folder URL; user enters base folder for a color
+  const [colorFolders, setColorFolders] = useState<Record<string, string>>({});
   // optional mapping to preserve existing variant ids when editing
   const [variantIdMap, setVariantIdMap] = useState<Record<string, string>>({});
 
@@ -53,6 +55,9 @@ const ProductForm: React.FC<ProductFormProps> = ({ product, variants = [], onSav
         stocks[key] = v.stock ?? 0;
         pricing[key] = { original_price: v.original_price ?? 0, discount: v.discount ?? 0 };
         if (v.id) idMap[key] = v.id;
+        if (v.image_folder) {
+          setColorFolders(prev => ({ ...prev, [v.color]: v.image_folder! }));
+        }
       }
       setVariantStocks(stocks);
       setVariantPricing(pricing);
@@ -74,6 +79,10 @@ const ProductForm: React.FC<ProductFormProps> = ({ product, variants = [], onSav
 
   const setPricingFor = (key: string, original_price: number, discount: number) => {
     setVariantPricing(prev => ({ ...prev, [key]: { original_price, discount } }));
+  };
+
+  const setColorFolder = (color: string, url: string) => {
+    setColorFolders(prev => ({ ...prev, [color]: url }));
   };
 
   // computed price helper
@@ -118,6 +127,8 @@ const ProductForm: React.FC<ProductFormProps> = ({ product, variants = [], onSav
           original_price,
           discount,
           price,
+          images: [],
+          image_folder: colorFolders[color] || undefined,
         });
       }
     }
@@ -257,61 +268,51 @@ const ProductForm: React.FC<ProductFormProps> = ({ product, variants = [], onSav
 
   {/* VARIANT GRID (stock/pricing per size-color) */}
         {selectedSizes.length > 0 && selectedColors.length > 0 && (
-          <div>
-            <p className="font-semibold mb-2">Variant inventory & pricing</p>
-            <div className="space-y-2 max-h-64 overflow-auto">
-              {selectedSizes.map((size) =>
-                selectedColors.map((color) => {
-                  const key = `${size}-${color}`;
-                  const pricing = variantPricing[key] ?? { original_price: 0, discount: 0 };
-                  const stock = variantStocks[key] ?? 0;
-                  const computedPrice = computePrice(pricing.original_price, pricing.discount);
-
-                  return (
-                    <div key={key} className="flex gap-3 items-center">
-                      <div className="w-40">{size} / {color}</div>
-
-                      <div className="flex gap-2 items-center">
-                        <input
-                          type="number"
-                          min={0}
-                          step="0.01"
-                          value={pricing.original_price}
-                          onChange={(e) => setPricingFor(key, Number(e.target.value), pricing.discount)}
-                          className="w-28 border px-2 py-1 rounded"
-                          placeholder="Original"
-                        />
-                        <input
-                          type="number"
-                          min={0}
-                          max={100}
-                          step="0.01"
-                          value={pricing.discount}
-                          onChange={(e) => setPricingFor(key, pricing.original_price, Number(e.target.value))}
-                          className="w-20 border px-2 py-1 rounded"
-                          placeholder="%"
-                        />
-                        <input
-                          type="number"
-                          value={computedPrice}
-                          readOnly
-                          className="w-28 bg-gray-100 px-2 py-1 rounded"
-                        />
-                        <input
-                          type="number"
-                          min={0}
-                          value={stock}
-                          onChange={(e) => setStockFor(key, Number(e.target.value))}
-                          className="w-20 border px-2 py-1 rounded"
-                          placeholder="Stock"
-                        />
-                        {/* hidden: existing variant id if editing */}
-                        <input type="hidden" value={variantIdMap[key] ?? ''} />
+          <div className="space-y-6">
+            <div>
+              <p className="font-semibold mb-2">Inventory & Pricing (per Size/Color)</p>
+              <div className="space-y-2 max-h-64 overflow-auto">
+                {selectedSizes.map((size) =>
+                  selectedColors.map((color) => {
+                    const key = `${size}-${color}`;
+                    const pricing = variantPricing[key] ?? { original_price: 0, discount: 0 };
+                    const stock = variantStocks[key] ?? 0;
+                    const computedPrice = computePrice(pricing.original_price, pricing.discount);
+                    return (
+                      <div key={key} className="flex gap-3 items-center">
+                        <div className="w-40">{size} / {color}</div>
+                        <div className="flex gap-2 items-center">
+                          <input type="number" min={0} step="0.01" value={pricing.original_price} onChange={(e) => setPricingFor(key, Number(e.target.value), pricing.discount)} className="w-28 border px-2 py-1 rounded" placeholder="Original" />
+                          <input type="number" min={0} max={100} step="0.01" value={pricing.discount} onChange={(e) => setPricingFor(key, pricing.original_price, Number(e.target.value))} className="w-20 border px-2 py-1 rounded" placeholder="%" />
+                          <input type="number" value={computedPrice} readOnly className="w-28 bg-gray-100 px-2 py-1 rounded" />
+                          <input type="number" min={0} value={stock} onChange={(e) => setStockFor(key, Number(e.target.value))} className="w-20 border px-2 py-1 rounded" placeholder="Stock" />
+                          <input type="hidden" value={variantIdMap[key] ?? ''} />
+                        </div>
                       </div>
-                    </div>
-                  );
-                })
-              )}
+                    );
+                  })
+                )}
+              </div>
+            </div>
+            <div>
+              <p className="font-semibold mb-2">Color Image Folders (shared across sizes)</p>
+              <div className="space-y-4">
+                {selectedColors.map(color => (
+                  <div key={color} className="border rounded p-3 space-y-2">
+                    <div className="font-medium">{color}</div>
+                    <input
+                      type="text"
+                      placeholder={`Folder URL for ${color} (up to /<Color>)`}
+                      className="border px-2 py-1 text-xs rounded w-full"
+                      value={colorFolders[color] || ''}
+                      onChange={(e) => setColorFolder(color, e.target.value.trim())}
+                    />
+                    {colorFolders[color] && (
+                      <div className="text-xs text-gray-500 break-all">Using folder: {colorFolders[color]}</div>
+                    )}
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
         )}

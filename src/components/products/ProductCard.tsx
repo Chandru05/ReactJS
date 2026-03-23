@@ -2,14 +2,15 @@
 
 
 import React, { useState, useEffect } from "react";
-import { Eye, Star } from "lucide-react";
+import { Eye, Star, Maximize2 } from "lucide-react";
 import { Product, ProductVariant } from '@/components/types';
+import ImageLightbox from './ImageLightbox';
 
 
 interface ProductCardProps {
   product: Product;
   productVariants: ProductVariant[];
-  onAddToCart: (product: Product, size: string, color: string) => void;
+  onAddToCart: (product: Product | (Product & { productVariants?: ProductVariant[] }), size: string, color: string) => void;
   onQuickView: (product: Product) => void;
 }
 
@@ -23,6 +24,55 @@ const ProductCard: React.FC<ProductCardProps> = ({ product, productVariants, onA
 
   // Find the variant for the selected size/color
   const selectedVariant = productVariants.find((v: ProductVariant) => v.size === selectedSize && v.color === selectedColor);
+  // Dynamically fetched images from folder if needed
+  const [folderImages, setFolderImages] = useState<string[]>([]);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [touchStartX, setTouchStartX] = useState<number | null>(null);
+  const [touchDeltaX, setTouchDeltaX] = useState<number>(0);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+
+  useEffect(() => {
+    const loadFolderImages = async () => {
+      if (!selectedVariant) { setFolderImages([]); return; }
+      try {
+        // 1. Direct variant images
+        if (selectedVariant.images && selectedVariant.images.length) {
+          setFolderImages(selectedVariant.images);
+          return;
+        }
+        // Helper to fetch folder
+        const fetchFolder = async (folder?: string | null) => {
+          if (!folder) return [] as string[];
+          const res = await fetch(`/api/media/list?folder=${encodeURIComponent(folder)}`);
+          if (!res.ok) return [];
+          const json = await res.json();
+          return json.files || [];
+        };
+        // 2. Variant folder listing
+        const variantFolderImages = await fetchFolder(selectedVariant.image_folder);
+        if (variantFolderImages.length) { setFolderImages(variantFolderImages); return; }
+        // 3. Cross-color fallback
+        for (const v of productVariants) {
+          if (v === selectedVariant) continue;
+            if (v.images && v.images.length) { setFolderImages(v.images); return; }
+          const otherFolderImages = await fetchFolder(v.image_folder);
+          if (otherFolderImages.length) { setFolderImages(otherFolderImages); return; }
+        }
+        // 4. Product root fallback (treat product.image as folder if no extension)
+        if (product.image && !/\.(png|jpe?g|webp|gif|avif)$/i.test(product.image)) {
+          const productRootImages = await fetchFolder(product.image);
+          if (productRootImages.length) { setFolderImages(productRootImages); return; }
+        }
+        setFolderImages([]);
+      } catch (e) {
+        console.warn('loadFolderImages error', e);
+        setFolderImages([]);
+      }
+    };
+    loadFolderImages();
+  }, [selectedVariant, productVariants, product.image]);
+
+  useEffect(() => { setActiveIndex(0); }, [folderImages]);
 
   // Compute discount if possible
   const discount = selectedVariant && selectedVariant.original_price > 0
@@ -57,14 +107,85 @@ const ProductCard: React.FC<ProductCardProps> = ({ product, productVariants, onA
     // eslint-disable-next-line
   }, [selectedSize, productVariants]);
 
+  const handleTouchStart = (e: React.TouchEvent) => {
+    if (e.touches.length === 1) {
+      setTouchStartX(e.touches[0].clientX);
+      setTouchDeltaX(0);
+    }
+  };
+  const handleTouchMove = (e: React.TouchEvent) => {
+    if (touchStartX !== null && e.touches.length === 1) {
+      setTouchDeltaX(e.touches[0].clientX - touchStartX);
+    }
+  };
+  const handleTouchEnd = () => {
+    if (touchStartX !== null) {
+      if (touchDeltaX > 40) {
+        setActiveIndex((activeIndex - 1 + folderImages.length) % folderImages.length);
+      } else if (touchDeltaX < -40) {
+        setActiveIndex((activeIndex + 1) % folderImages.length);
+      }
+    }
+    setTouchStartX(null);
+    setTouchDeltaX(0);
+  };
+
   return (
+    <>
     <div className="bg-white rounded-lg shadow-sm hover:shadow-lg transition-shadow border">
       <div className="relative">
-        <img
-          src={product.image || undefined} 
-          alt={product.name}
-          className="w-full h-64 object-cover rounded-t-lg"
-        />
+  <div
+    className="relative h-64 bg-gray-100 rounded-t-lg overflow-hidden group select-none"
+    onTouchStart={handleTouchStart}
+    onTouchMove={handleTouchMove}
+    onTouchEnd={handleTouchEnd}
+  >
+          {folderImages.length > 0 ? (
+            <>
+              <img
+                src={folderImages[activeIndex]}
+                alt={product.name}
+                loading="lazy"
+                className="w-full h-64 object-cover rounded-t-lg transition-transform"
+                style={{ transform: touchStartX !== null ? `translateX(${touchDeltaX}px)` : undefined }}
+              />
+              {folderImages.length > 1 && (
+                <div className="absolute inset-0 flex items-center justify-between px-2 pointer-events-none">
+                  <button
+                    type="button"
+                    onClick={(e) => { e.stopPropagation(); setActiveIndex((activeIndex - 1 + folderImages.length) % folderImages.length); }}
+                    className="bg-black/40 text-white rounded-full h-8 w-8 flex items-center justify-center pointer-events-auto hover:bg-black/60"
+                  >&lt;</button>
+                  <button
+                    type="button"
+                    onClick={(e) => { e.stopPropagation(); setActiveIndex((activeIndex + 1) % folderImages.length); }}
+                    className="bg-black/40 text-white rounded-full h-8 w-8 flex items-center justify-center pointer-events-auto hover:bg-black/60"
+                  >&gt;</button>
+                </div>
+              )}
+              <div className="absolute bottom-2 left-0 right-0 flex justify-center gap-1">
+                {folderImages.map((_, i) => (
+                  <button
+                    key={i}
+                    onClick={(e) => { e.stopPropagation(); setActiveIndex(i); }}
+                    className={`h-2 w-2 rounded-full ${i === activeIndex ? 'bg-white' : 'bg-white/40'}`}
+                  />
+                ))}
+              </div>
+            </>
+          ) : (
+            <div className="w-full h-64 flex items-center justify-center text-xs text-gray-500">
+              {product.image ? (
+                <img
+                  src={product.image}
+                  alt={product.name}
+                  className="w-full h-64 object-cover rounded-t-lg"
+                  onError={(e) => { (e.currentTarget as HTMLImageElement).style.display='none'; }}
+                />
+              ) : 'No images'}
+            </div>
+          )}
+        </div>
         {discount > 0 && (
           <span className="absolute top-2 left-2 bg-red-500 text-white text-xs px-2 py-1 rounded">
             {discount}% OFF
@@ -77,10 +198,21 @@ const ProductCard: React.FC<ProductCardProps> = ({ product, productVariants, onA
         )}
         <button
           onClick={() => onQuickView(product)}
-          className="absolute inset-0 bg-black bg-opacity-0 hover:bg-opacity-20 flex items-center justify-center opacity-0 hover:opacity-100 transition-all"
+          className="absolute inset-0 bg-black/0 hover:bg-black/30 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all z-10 pointer-events-none"
+          aria-label={`Quick view ${product.name}`}
         >
-          <Eye className="h-6 w-6 text-white" />
+          <Eye className="h-6 w-6 text-white drop-shadow pointer-events-auto" />
         </button>
+        {folderImages.length > 0 && (
+          <button
+            type="button"
+            onClick={(e) => { e.stopPropagation(); setLightboxOpen(true); }}
+            aria-label="Enlarge image"
+            className="absolute bottom-2 right-2 bg-white/80 backdrop-blur text-gray-800 text-xs px-2 py-1 rounded shadow hover:bg-white z-20 flex items-center gap-1"
+          >
+            <Maximize2 className="h-3 w-3" /> View
+          </button>
+        )}
       </div>
       
       <div className="p-4">
@@ -141,7 +273,7 @@ const ProductCard: React.FC<ProductCardProps> = ({ product, productVariants, onA
         </div>
         
         <button
-          onClick={() => onAddToCart(product, selectedSize, selectedColor)}
+          onClick={() => onAddToCart({ ...(product as any), productVariants }, selectedSize, selectedColor)}
           disabled={!selectedVariant || selectedVariant.stock === 0}
           className="w-full bg-purple-600 text-white py-2 px-4 rounded-lg hover:bg-purple-700 disabled:bg-gray-300 disabled:cursor-not-allowed transition-colors"
         >
@@ -149,6 +281,16 @@ const ProductCard: React.FC<ProductCardProps> = ({ product, productVariants, onA
         </button>
       </div>
     </div>
+    {lightboxOpen && folderImages.length > 0 && (
+      <ImageLightbox
+        images={folderImages}
+        index={activeIndex}
+        onIndexChange={setActiveIndex}
+        onClose={() => setLightboxOpen(false)}
+        title={product.name}
+      />
+    )}
+  </>
   );
 };
 

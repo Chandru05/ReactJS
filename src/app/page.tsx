@@ -4,7 +4,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 
 import Header from '@/components/layout/Header';
 
-import { CheckoutFormData, Product, Order, Customer, ProductVariant } from '@/components/types';
+import { CheckoutFormData, Product, OrderRecord, OrderItem, CustomerProfile, ProductVariant } from '@/components/types';
 import AdminDashboard from '@/components/admin/AdminDashboard';
 import LoginModal from '@/components/auth/LoginModal';
 
@@ -19,6 +19,7 @@ import { Filter, X } from 'lucide-react';
 import { useProducts } from '@/hooks/useProducts';
 
 import { supabase } from '@/lib/supabase';
+// NOTE: Direct table writes for orders/status now routed through API endpoints.
 
 // Mock data for development
 const categories = [
@@ -27,42 +28,6 @@ const categories = [
   { id: 3, name: 'Bottoms', slug: 'bottoms', count: 28 },
   { id: 4, name: 'Ethnic Wear', slug: 'ethnic', count: 38 },
   { id: 5, name: 'Western Wear', slug: 'western', count: 42 }
-];
-
-
-const mockOrders: Order[] = [
-  {
-    id: 'ORD-001',
-    customerName: 'Priya Sharma',
-    email: 'priya@example.com',
-    total: 5998,
-    status: 'pending',
-    date: '2024-08-24',
-    items: [
-      { productId: 1, name: 'Floral Summer Dress', quantity: 2, price: 2999 }
-    ]
-  },
-  {
-    id: 'ORD-002',
-    customerName: 'Anita Kumar',
-    email: 'anita@example.com',
-    total: 3798,
-    status: 'confirmed',
-    date: '2024-08-23',
-    items: [
-      { productId: 2, name: 'Casual Cotton Top', quantity: 1, price: 1299 },
-      { productId: 3, name: 'High Waist Jeans', quantity: 1, price: 2499 }
-    ]
-  }
-];
-
-const mockCustomers: Customer[] = [
-  {
-    id: 'CUST-001',
-    name: 'Priya Sharma',
-    email: 'priya@example.com',
-    created_at: '2024-08-24',
-  }
 ];
 
 
@@ -75,8 +40,9 @@ const App = () => {
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const { products, setProducts } = useProducts();
-  const [orders, setOrders] = useState<Order[]>(mockOrders);
-  const [customers] = useState<Customer[]>(mockCustomers);
+  // Realtime-backed domain state
+  const [orders, setOrders] = useState<OrderRecord[]>([]);
+  const [customers, setCustomers] = useState<CustomerProfile[]>([]);
   const [quickViewProduct, setQuickViewProduct] = useState<Product | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [variants, setVariants] = useState<ProductVariant[]>([])
@@ -93,8 +59,9 @@ const App = () => {
   
   const { cart, addToCart, updateQuantity, removeFromCart, getCartTotal, getCartCount } = useCart();
   const { user, isAdmin, login, logout } = useAuth();
-  // Fetch variants and subscribe on mount
+  // Fetch variants and subscribe only for admins
   useEffect(() => {
+    if (!isAdmin) { setVariantsLoading(false); return; }
     const load = async () => {
       setVariantsLoading(true);
       const { data, error } = await supabase.from('product_variants').select('*');
@@ -124,16 +91,73 @@ const App = () => {
       })
       .subscribe();
     return () => { supabase.removeChannel(channel); };
-  }, []);
+  }, [isAdmin]);
+
+  // Load Orders & Customers only for admins + realtime
+  useEffect(() => {
+    if (!isAdmin) { setOrders([]); setCustomers([]); return; }
+    const fetchOrders = async () => {
+      const { data, error } = await supabase
+        .from('orders')
+        .select('*, order_items(*)')
+        .order('created_at', { ascending: false });
+      if (error) {
+        console.error('fetch orders err', error);
+      } else if (data) {
+        setOrders(data as unknown as OrderRecord[]);
+      }
+    };
+    const fetchCustomers = async () => {
+      const { data, error } = await supabase
+        .from('customers')
+        .select('*')
+        .order('created_at', { ascending: false });
+      if (error) {
+        console.error('fetch customers err', error);
+      } else if (data) {
+        setCustomers(data as CustomerProfile[]);
+      }
+    };
+    fetchOrders();
+    fetchCustomers();
+    const channel = supabase
+      .channel('rt-orders-customers')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, (payload) => {
+        const row = payload.new as any;
+        setOrders(prev => {
+          if (payload.eventType === 'DELETE') {
+            return prev.filter(o => o.id !== (payload.old as any).id);
+          }
+          return prev.some(o => o.id === row.id)
+            ? prev.map(o => (o.id === row.id ? { ...o, ...row } : o))
+            : [row as OrderRecord, ...prev];
+        });
+        fetchOrders();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'order_items' }, () => fetchOrders())
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'customers' }, (payload) => {
+        const row = payload.new as any;
+        setCustomers(prev => {
+          if (payload.eventType === 'DELETE') {
+            return prev.filter(c => c.id !== (payload.old as any).id);
+          }
+          return prev.some(c => c.id === row.id)
+            ? prev.map(c => (c.id === row.id ? { ...c, ...row } : c))
+            : [row as CustomerProfile, ...prev];
+        });
+      })
+      .subscribe();
+    return () => { supabase.removeChannel(channel); };
+  }, [isAdmin]);
 
   // Derived product metrics based on current variant list
   const enrichedProducts = useMemo(() => {
     return products.map(p => {
-      const pv = variants.filter(v => v.product_id === p.id);
-      if (pv.length === 0) return p;
+      const baseVariants: any[] = isAdmin ? variants.filter(v => v.product_id === p.id) : (p as any).variants || [];
+      if (!baseVariants || baseVariants.length === 0) return p;
       let minPrice: number | undefined = undefined;
       let totalStock = 0;
-      pv.forEach(v => {
+      baseVariants.forEach(v => {
         const effPrice = v.price ?? (v.original_price - (v.original_price * (v.discount / 100)));
         if (effPrice !== undefined && (minPrice === undefined || effPrice < minPrice)) {
           minPrice = effPrice;
@@ -142,7 +166,7 @@ const App = () => {
       });
       return { ...p, minPrice, totalStock } as Product & { minPrice?: number; totalStock?: number };
     });
-  }, [products, variants]);
+  }, [products, variants, isAdmin]);
   
   // const filteredProducts = selectedCategory === 'all' 
   //   ? products 
@@ -181,212 +205,191 @@ const visibleProducts = useMemo(() => {
     addToast('success', `Added ${product.name} (${size}/${color}) to cart`);
   };
   
-  const handleCheckout = (orderData: CheckoutFormData) => {
-    const newOrder: Order = {
-      id: `ORD-${String(orders.length + 1).padStart(3, '0')}`,
-      customerName: orderData.name,
-      email: orderData.email,
-      // phone: orderData.phone,
-      //address: `${orderData.address}, ${orderData.city}, ${orderData.pincode}`,
-      total: getCartTotal(),
-      status: 'pending',
-      date: new Date().toISOString().split('T')[0],
-      items: cart.map(item => ({
-        productId: item.id,
-        name: item.name,
-        size: item.size,
-        color: item.color,
-        quantity: item.quantity,
-        price: item.price
-      })),
-      //notes: orderData.notes
-    };
-    
-    setOrders(prev => [...prev, newOrder]);
-    
-    // Clear cart after successful order
-    cart.forEach(item => removeFromCart(item.id, item.size, item.color));
-    
-    setIsCheckoutOpen(false);
-    
-    addToast('success', `Order ${newOrder.id} placed successfully`);
+  const handleCheckout = async (orderData: any) => {
+    try {
+      const { mode, name, email, phone, address, city, pincode, notes, password } = orderData;
+      // If registering, perform auth signup first client-side (still needed for session establishment)
+      let customer_id: string | null = null;
+      if (mode === 'register' && !user) {
+        const { data: signUpData, error: signUpErr } = await supabase.auth.signUp({ email, password });
+        if (signUpErr) { addToast('error', `Registration failed: ${signUpErr.message}`); return; }
+        customer_id = signUpData.user?.id || null;
+      } else if (user && mode !== 'guest') {
+        customer_id = user.id;
+      }
+
+      const apiPayload: any = {
+        mode: customer_id ? (mode === 'guest' ? 'guest' : (mode === 'register' ? 'register' : 'existing')) : 'guest',
+        customer_id: customer_id || null,
+        notes: notes || undefined,
+        total: getCartTotal(),
+        items: cart.map(ci => ({
+          product_id: ci.id,
+          variant_id: ci.variant_id || null,
+          product_name: ci.name || (ci as any).product_name || 'Unknown',
+          size: ci.size,
+            color: ci.color,
+          quantity: ci.quantity,
+          unit_price: ci.price
+        }))
+      };
+      if (!customer_id) {
+        apiPayload.guest = { name, email, phone, address, city, pincode };
+      }
+
+      const res = await fetch('/api/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(apiPayload)
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(()=>({ error: res.statusText }));
+        addToast('error', `Order failed: ${err.error || res.statusText}`);
+        return;
+      }
+      const order = await res.json();
+      setOrders(prev => [order as OrderRecord, ...prev]);
+      cart.forEach(item => removeFromCart(item.id, item.size, item.color));
+      setIsCheckoutOpen(false);
+      addToast('success','Order placed successfully');
+    } catch (e:any) {
+      console.error('checkout api err', e);
+      addToast('error','Unexpected checkout error');
+    }
   };
 
-// Add Product
-const handleAddProduct = async (product: Product, variants: ProductVariant[]) => {
-  // add product
-  const {id, ...productWithoutId} = product;
-  const { data: productData, error: pErr } = await supabase
-  .from("products")
-  .insert([productWithoutId])
-  .select()
-  .single();
-
-  if (pErr) {
-    console.error("Error adding product:", pErr.message);
-    return;
-  }
-
-  const prodId = productData.id;
-
-    const variantsPayload = variants.map(v => ({
-    id: v.id || (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2)),
-    product_id: prodId,
-    size: v.size,
-    color: v.color,
-    stock: v.stock,
-    original_price: v.original_price,
-    discount: v.discount,
-    sku: v.sku ?? null,
-  }));
-
-  if(!prodId) {
-    console.error("Product ID is missing for variant upload.");
-    return;
-  }
-  if(variantsPayload.length === 0) {
-    console.warn("No variants to upload for this product.");
-    return;
-  }
-
-  const { error: vErr, data: insertedVariants } = await supabase
-    .from('product_variants')
-    .upsert(variantsPayload, { ignoreDuplicates: false })
-    .select();
-
-  if (vErr) {
-      if (vErr.code === '23505') { // Unique constraint violation
-      alert('This product variant already exists!');
-    } else {
-      console.error('Error:', vErr.message);
+  const handleUpdateOrderStatus = async (orderId: string, status: string) => {
+    const existing = orders.find(o => o.id === orderId);
+    if (!existing) { addToast('error','Order not found'); return; }
+    if (existing.status === 'cancelled') { addToast('warning','Cancelled order is read-only'); return; }
+    if (existing.status === status) return;
+    try {
+      let token: string | undefined;
+      try { token = (await supabase.auth.getSession()).data.session?.access_token; } catch {}
+      const res = await fetch(`/api/orders/${orderId}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify({ status })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(()=>({ error: res.statusText }));
+        addToast('error', `Status update failed: ${err.error || res.statusText}`);
+        return;
+      }
+      const updated = await res.json();
+      setOrders(prev => prev.map(o => o.id === orderId ? { ...(o as any), ...updated } : o));
+      addToast('success','Order status updated');
+    } catch (e:any) {
+      console.error('status update api err', e);
+      addToast('error','Unexpected status update error');
     }
-    return;
-  }
+  };
 
-  // Optimistically update local state
-  setProducts(prev => [...prev, productData]);
-  if (insertedVariants) {
-    setVariants(prev => [...prev, ...insertedVariants]);
-  }
-};
-
-// Update Product
-const handleUpdateProduct = async (product: Product, incomingVariants: ProductVariant[]): Promise<void> => {
-  // update product
-  const { data: updatedProduct, error: puErr } = await supabase
-    .from('products')
-    .update({
+// Add Product via API
+const handleAddProduct = async (product: Product, variants: ProductVariant[]) => {
+  try {
+    const payload = {
       name: product.name,
       category: product.category,
-      image: product.image,
+      image: product.image || null,
       featured: product.featured ?? false,
       rating: product.rating ?? 0,
       reviews: product.reviews ?? 0,
-      source_place: (product as any).source_place ?? null,
-      vendor: (product as any).vendor ?? null
-    })
-    .eq('id', product.id)
-    .select()
-    .single();
-
-  if (puErr) {
-    console.error('product update err', puErr);
-    return;
-  }
-
-  // Determine deletions (variants removed in form)
-  const existingForProduct: ProductVariant[] = variants.filter(v => v.product_id === product.id);
-  const incomingKeySet = new Set(incomingVariants.map(v => `${v.size}|||${v.color}`));
-  const toDeleteIds = existingForProduct
-    .filter((v: ProductVariant) => !incomingKeySet.has(`${v.size}|||${v.color}`))
-    .map((v: ProductVariant) => v.id)
-    .filter(Boolean) as string[];
-
-  console.log('[Variant Update] existing ids:', existingForProduct.map(v => v.id));
-  console.log('[Variant Update] incoming keys:', Array.from(incomingKeySet));
-  console.log('[Variant Update] toDeleteIds:', toDeleteIds);
-
-  if (toDeleteIds.length > 0) {
-    const { error: delErr } = await supabase.from('product_variants').delete().in('id', toDeleteIds);
-    if (delErr) {
-      console.error('variant delete err', delErr);
-      addToast('error', 'Failed removing some variants');
-    } else {
-      setVariants(prev => prev.filter(v => !toDeleteIds.includes(v.id!)));
+      source_place: (product as any).source_place || null,
+      vendor: (product as any).vendor || null,
+      variants: variants.map(v => ({
+        id: v.id,
+        size: v.size,
+        color: v.color,
+        stock: v.stock,
+        original_price: v.original_price,
+        discount: v.discount,
+        sku: v.sku || null,
+        images: v.images || null,
+        image_folder: v.image_folder || null,
+      }))
+    };
+  let token: string | undefined; try { token = (await supabase.auth.getSession()).data.session?.access_token; } catch {}
+  const res = await fetch('/api/products', { method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(payload) });
+    if (!res.ok) {
+      const err = await res.json().catch(()=>({ error: res.statusText }));
+      addToast('error', `Add product failed: ${err.error}`);
+      return;
     }
+    const created = await res.json();
+    setProducts(prev => [created, ...prev]);
+    if (created.variants) setVariants(prev => [...prev, ...created.variants]);
+    addToast('success','Product created');
+  } catch (e:any) {
+    console.error('create product error', e);
+    addToast('error','Unexpected product create error');
   }
-
-  // Deduplicate incoming (size,color)
-  const seen = new Set<string>();
-  const variantsPayload = incomingVariants.filter(v => {
-    const key = `${v.size}|||${v.color}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  }).map(v => ({
-    id: v.id || (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2)),
-    product_id: product.id,
-    size: v.size,
-    color: v.color,
-    stock: v.stock,
-    original_price: v.original_price,
-    discount: v.discount,
-    sku: v.sku ?? null,
-  }));
-
-  // Skip if no variants to upsert
-  if (variantsPayload.length === 0) {
-    console.warn("No variants to update for this product.");
-    addToast('info', 'Product updated (no variants remain)');
-    return;
-  }
-
-  // Debug: log the payload being sent
-  console.log('Upserting variants payload:', variantsPayload);
-
-  const { error: vErr, data: upserted } = await supabase
-    .from('product_variants')
-    .upsert(variantsPayload, { ignoreDuplicates: false })
-    .select();
-
-  if (vErr) {
-    console.error('variants upsert err', vErr);
-    console.error('Full error object:', JSON.stringify(vErr, null, 2));
-    return;
-  }
-
-  // Optimistically update the local products list
-  setProducts(prev => prev.map(p => (p.id === product.id ? { ...p, ...updatedProduct } : p)));
-
-  // Merge updated variants into local variant state
-  if (upserted && Array.isArray(upserted)) {
-    setVariants(prev => {
-      const map = new Map<string, ProductVariant>();
-      // existing
-      prev.forEach(v => map.set(v.id ? v.id : `${v.product_id}-${v.size}-${v.color}`, v));
-      (upserted as ProductVariant[]).forEach((v: ProductVariant) => map.set(v.id ? v.id : `${v.product_id}-${v.size}-${v.color}`, v));
-      return Array.from(map.values());
-    });
-  }
-  if (seen.size < incomingVariants.length) {
-    addToast('warning', 'Duplicate variant entries were ignored');
-  }
-  addToast('success', 'Product updated');
 };
 
-// Delete Product
-const handleDeleteProduct = async (id: string) => {
-  const { error } = await supabase
-    .from("products")
-    .delete()
-    .eq("id", id);
-
-  if (error) {
-    console.error("Error deleting product:", error.message);
-    return;
+// Update Product via API
+const handleUpdateProduct = async (product: Product, incomingVariants: ProductVariant[]): Promise<void> => {
+  try {
+    const payload = {
+      name: product.name,
+      category: product.category,
+      image: product.image || null,
+      featured: product.featured ?? false,
+      rating: product.rating ?? 0,
+      reviews: product.reviews ?? 0,
+      source_place: (product as any).source_place || null,
+      vendor: (product as any).vendor || null,
+      variants: incomingVariants.map(v => ({
+        id: v.id,
+        size: v.size,
+        color: v.color,
+        stock: v.stock,
+        original_price: v.original_price,
+        discount: v.discount,
+        sku: v.sku || null,
+        images: v.images || null,
+        image_folder: v.image_folder || null,
+      }))
+    };
+  let token: string | undefined; try { token = (await supabase.auth.getSession()).data.session?.access_token; } catch {}
+  const res = await fetch(`/api/products/${product.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(payload) });
+    if (!res.ok) {
+      const err = await res.json().catch(()=>({ error: res.statusText }));
+      addToast('error', `Update failed: ${err.error}`);
+      return;
+    }
+    const updated = await res.json();
+    setProducts(prev => prev.map(p => p.id === product.id ? { ...p, ...updated } : p));
+    if (updated.variants) {
+      // Replace variants for this product
+      setVariants(prev => [
+        ...prev.filter(v => v.product_id !== product.id),
+        ...updated.variants
+      ]);
+    }
+    addToast('success','Product updated');
+  } catch (e:any) {
+    console.error('update product error', e);
+    addToast('error','Unexpected product update error');
   }
+};
 
-  setProducts(prev => prev.filter(p => p.id !== id));
+// Delete Product via API
+const handleDeleteProduct = async (id: string) => {
+  try {
+  let token: string | undefined; try { token = (await supabase.auth.getSession()).data.session?.access_token; } catch {}
+  const res = await fetch(`/api/products/${id}`, { method: 'DELETE', headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) } });
+    if (!res.ok) {
+      const err = await res.json().catch(()=>({ error: res.statusText }));
+      addToast('error', `Delete failed: ${err.error}`);
+      return;
+    }
+    setProducts(prev => prev.filter(p => p.id !== id));
+    setVariants(prev => prev.filter(v => v.product_id !== id));
+    addToast('success','Product deleted');
+  } catch (e:any) {
+    console.error('delete product error', e);
+    addToast('error','Unexpected product delete error');
+  }
 };
   
   if (isAdmin && currentView === 'admin') {
@@ -411,9 +414,11 @@ const handleDeleteProduct = async (id: string) => {
           products={enrichedProducts}
           customers={customers}
           onAddProduct={handleAddProduct}
-          onUpdateProduct={handleUpdateProduct}
+            onUpdateProduct={handleUpdateProduct}
           onDeleteProduct={handleDeleteProduct} 
-          allVariants={variants} />
+          allVariants={variants}
+          onUpdateOrderStatus={handleUpdateOrderStatus}
+        />
       </div>
     );
   }
@@ -582,15 +587,20 @@ const handleDeleteProduct = async (id: string) => {
             </div>
             
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
-              {visibleProducts.map(product => (
-                <ProductCard 
-                  key={product.id} 
-                  product={product} 
-                  productVariants={variants.filter(v => v.product_id === product.id)}
-                  onAddToCart={handleAddToCart}
-                  onQuickView={setQuickViewProduct}
-                />
-              ))}
+              {visibleProducts.map(product => {
+                const cardVariants = isAdmin 
+                  ? variants.filter(v => v.product_id === product.id) 
+                  : (product.variants || []);
+                return (
+                  <ProductCard 
+                    key={product.id} 
+                    product={product}
+                    productVariants={cardVariants}
+                    onAddToCart={handleAddToCart}
+                    onQuickView={setQuickViewProduct}
+                  />
+                );
+              })}
             </div>
           </div>
         </div>
@@ -605,13 +615,9 @@ const handleDeleteProduct = async (id: string) => {
         removeFromCart={removeFromCart}
         getCartTotal={getCartTotal}
         onCheckout={() => {
-          if (!user) {
-            setIsLoginOpen(true);
-            setIsCartOpen(false);
-          } else {
-            setIsCheckoutOpen(true);
-            setIsCartOpen(false);
-          }
+          // Open checkout directly; inside CheckoutForm user can choose guest/register
+          setIsCheckoutOpen(true);
+          setIsCartOpen(false);
         }}
       />
       
@@ -645,10 +651,3 @@ const handleDeleteProduct = async (id: string) => {
   );
 };
 export default App;
-
-// -------------------- Added Variant Fetch & Derived Product Metrics --------------------
-// Fetch variants & subscribe + derive product summaries
-// Placed at file end to keep main component readable.
-
-// NOTE: Because of Next.js 'use client', side-effects inside component.
-// Add effect inside component definition (patch earlier)
